@@ -118,6 +118,10 @@ if host_system == 'windows'
   if target_winver != ''
     cargs += '-DTARGET_WINVER=@0@'.format(target_winver)
   endif
+elif host_system == 'cygwin'
+  libslirp_deps += [
+    cc.find_library('iphlpapi')
+  ]
 elif host_system == 'darwin'
   libslirp_deps += [
     cc.find_library('resolv')
@@ -165,6 +169,10 @@ sources = [
   'src/version.c',
   'src/vmstate.c',
 ]
+
+if host_system == 'windows' or host_system == 'cygwin'
+  sources += 'src/win_dns.c'
+endif
 
 mapfile = 'src/libslirp.map'
 vflag = []

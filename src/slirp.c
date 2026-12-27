@@ -38,35 +38,8 @@
 #undef if_mtu
 #endif
 
-#if defined(_WIN32)
-
-#define INITIAL_DNS_ADDR_BUF_SIZE 32 * 1024
-#define REALLOC_RETRIES 5
-
-// Broadcast site local DNS resolvers. We do not use these because they are
-// highly unlikely to be valid.
-// https://www.ietf.org/proceedings/52/I-D/draft-ietf-ipngwg-dns-discovery-03.txt
-static const struct in6_addr SITE_LOCAL_DNS_BROADCAST_ADDRS[] = {
-    {
-        {{
-            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
-        }}
-    },
-    {
-        {{
-            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02
-        }}
-    },
-    {
-        {{
-            0xfe, 0xc0, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
-        }}
-    },
-};
-
+#if defined(_WIN32) || defined(__CYGWIN__)
+#include "win_dns.h"
 #endif
 
 unsigned int slirp_debug;
@@ -98,62 +71,30 @@ static unsigned dns6_addr_time;
 /* for the aging of certain requests like DNS */
 #define TIMEOUT_DEFAULT 1000 /* milliseconds */
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__CYGWIN__)
 
 int get_dns_addr(struct in_addr *pdns_addr, uint16_t *pdns_port)
 {
-    FIXED_INFO *FixedInfo = NULL;
-    ULONG BufLen;
-    DWORD ret;
-    IP_ADDR_STRING *pIPAddr;
+    char server[16];
+    unsigned long ret;
     struct in_addr tmp_addr;
 
     if (dns_addr.s_addr != 0 && (curtime - dns_addr_time) < TIMEOUT_DEFAULT) {
         *pdns_addr = dns_addr;
+        *pdns_port = dns_port;
         return 0;
     }
 
-    FixedInfo = (FIXED_INFO *)GlobalAlloc(GPTR, sizeof(FIXED_INFO));
-    BufLen = sizeof(FIXED_INFO);
-
-    if (ERROR_BUFFER_OVERFLOW == GetNetworkParams(FixedInfo, &BufLen)) {
-        if (FixedInfo) {
-            GlobalFree(FixedInfo);
-            FixedInfo = NULL;
-        }
-        FixedInfo = GlobalAlloc(GPTR, BufLen);
-    }
-
-    if ((ret = GetNetworkParams(FixedInfo, &BufLen)) != ERROR_SUCCESS) {
+    if ((ret = win_get_dns(server, sizeof(server))) != 0) {
         printf("GetNetworkParams failed. ret = %08x\n", (unsigned)ret);
-        if (FixedInfo) {
-            GlobalFree(FixedInfo);
-            FixedInfo = NULL;
-        }
         return -1;
     }
 
-    pIPAddr = &(FixedInfo->DnsServerList);
-    inet_aton(pIPAddr->IpAddress.String, &tmp_addr);
+    inet_aton(server, &tmp_addr);
     *pdns_addr = tmp_addr;
     *pdns_port = dns_port = htons(53); // TODO: honor custom port
     dns_addr = tmp_addr;
     dns_addr_time = curtime;
-    if (FixedInfo) {
-        GlobalFree(FixedInfo);
-        FixedInfo = NULL;
-    }
-    return 0;
-}
-
-static int is_site_local_dns_broadcast(struct in6_addr *address)
-{
-    int i;
-    for (i = 0; i < G_N_ELEMENTS(SITE_LOCAL_DNS_BROADCAST_ADDRS); i++) {
-        if (in6_equal(address, &SITE_LOCAL_DNS_BROADCAST_ADDRS[i])) {
-            return 1;
-        }
-    }
     return 0;
 }
 
@@ -168,74 +109,12 @@ static void print_dns_v6_address(struct in6_addr address)
     DEBUG_RAW_CALL("IPv6 DNS server found: %s", address_str);
 }
 
-// Gets the first valid DNS resolver with an IPv6 address.
-// Ignores any site local broadcast DNS servers, as these
-// are on deprecated addresses and not generally expected
-// to work. Further details at:
-// https://www.ietf.org/proceedings/52/I-D/draft-ietf-ipngwg-dns-discovery-03.txt
-static int get_ipv6_dns_server(struct in6_addr *dns_server_address, uint32_t *scope_id)
-{
-    PIP_ADAPTER_ADDRESSES addresses = NULL;
-    PIP_ADAPTER_ADDRESSES address = NULL;
-    IP_ADAPTER_DNS_SERVER_ADDRESS *dns_server = NULL;
-    struct sockaddr_in6 *dns_v6_addr = NULL;
-
-    ULONG buf_size = INITIAL_DNS_ADDR_BUF_SIZE;
-    DWORD res = ERROR_BUFFER_OVERFLOW;
-    int i;
-
-    for (i = 0; i < REALLOC_RETRIES; i++) {
-        // If non null, we hit buffer overflow, free it so we can try again.
-        if (addresses != NULL) {
-            g_free(addresses);
-        }
-
-        addresses = g_malloc(buf_size);
-        res = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL,
-                                   addresses, &buf_size);
-
-        if (res != ERROR_BUFFER_OVERFLOW) {
-            break;
-        }
-    }
-
-    if (res != NO_ERROR) {
-        DEBUG_ERROR("Failed to get IPv6 DNS addresses due to error %lX", res);
-        goto failure;
-    }
-
-    address = addresses;
-    for (address = addresses; address != NULL; address = address->Next) {
-        for (dns_server = address->FirstDnsServerAddress;
-             dns_server != NULL;
-             dns_server = dns_server->Next) {
-
-            if (dns_server->Address.lpSockaddr->sa_family != AF_INET6) {
-                continue;
-            }
-
-            dns_v6_addr = (struct sockaddr_in6 *)dns_server->Address.lpSockaddr;
-            if (is_site_local_dns_broadcast(&dns_v6_addr->sin6_addr) == 0) {
-                print_dns_v6_address(dns_v6_addr->sin6_addr);
-                *dns_server_address = dns_v6_addr->sin6_addr;
-                *scope_id = dns_v6_addr->sin6_scope_id;
-
-                g_free(addresses);
-                return 0;
-            }
-        }
-    }
-
-    DEBUG_ERROR("No IPv6 DNS servers found.\n");
-
-failure:
-    g_free(addresses);
-    return -1;
-}
-
 int get_dns6_addr(struct in6_addr *pdns6_addr, uint16_t *pdns6_port,
                   uint32_t *scope_id)
 {
+    uint8_t addr[16];
+    long res;
+
     if (!in6_zero(&dns6_addr) && (curtime - dns6_addr_time) < TIMEOUT_DEFAULT) {
         *pdns6_addr = dns6_addr;
         *pdns6_port = dns6_port;
@@ -243,7 +122,10 @@ int get_dns6_addr(struct in6_addr *pdns6_addr, uint16_t *pdns6_port,
         return 0;
     }
 
-    if (get_ipv6_dns_server(pdns6_addr, scope_id) == 0) {
+    res = win_get_dns6(addr, scope_id);
+    if (res == 0) {
+        memcpy(pdns6_addr, addr, sizeof(addr));
+        print_dns_v6_address(*pdns6_addr);
         dns6_addr = *pdns6_addr;
         *pdns6_port = dns6_port = htons(53); // TODO: honor custom port
         dns6_addr_time = curtime;
@@ -251,13 +133,20 @@ int get_dns6_addr(struct in6_addr *pdns6_addr, uint16_t *pdns6_port,
         return 0;
     }
 
+    if (res < 0) {
+        DEBUG_ERROR("No IPv6 DNS servers found.\n");
+    } else {
+        DEBUG_ERROR("Failed to get IPv6 DNS addresses due to error %lX", res);
+    }
     return -1;
 }
 
+#ifdef _WIN32
 static void winsock_cleanup(void)
 {
     WSACleanup();
 }
+#endif
 
 #elif defined(__APPLE__)
 
